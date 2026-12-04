@@ -31,6 +31,7 @@ export default function SalesOrderDetail({ so, costCategories = [], isFinance, c
     const [newCostFile, setNewCostFile] = useState(null);
     const costFileRef = useRef(null);
     const [isSubmittingCost, setIsSubmittingCost] = useState(false);
+    const [isCopyingRevisionCosts, setIsCopyingRevisionCosts] = useState(false);
     // Modal state for editing cost
     const [editingCost, setEditingCost] = useState(null);
     const [editCostCategory, setEditCostCategory] = useState('');
@@ -228,6 +229,17 @@ export default function SalesOrderDetail({ so, costCategories = [], isFinance, c
         router.delete(route('sales-orders.costs.destroy', [so.id, costId]), {
             preserveScroll: true,
             onError: (errs) => Object.values(errs).forEach(m => toast.error(m)),
+        });
+    };
+
+    const handleCopyRevisionCosts = (targetId) => {
+        if (!confirm(`Salin COGS dari ${so.id} ke ${targetId}? COGS di SO lama tetap tersimpan.`)) return;
+
+        setIsCopyingRevisionCosts(true);
+        router.post(route('sales-orders.costs.copy-revision', targetId), {}, {
+            preserveScroll: true,
+            onError: (errs) => Object.values(errs).forEach(m => toast.error(m)),
+            onFinish: () => setIsCopyingRevisionCosts(false),
         });
     };
 
@@ -713,14 +725,28 @@ export default function SalesOrderDetail({ so, costCategories = [], isFinance, c
                             <FileText className="w-4 h-4 text-amber-500" />
                             Biaya Tambahan (Other COGS)
                         </h2>
-                        <button
-                            type="button"
-                            onClick={() => setShowCategoryModal(true)}
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 hover:text-brand-700 hover:bg-brand-50 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
-                        >
-                            <FolderPlus className="w-3.5 h-3.5" />
-                            <span>+ Kelola Kategori</span>
-                        </button>
+                        <div className="flex items-center gap-2">
+                            {so.revision_cost_targets?.map((target) => (
+                                <button
+                                    key={target.id}
+                                    type="button"
+                                    onClick={() => handleCopyRevisionCosts(target.id)}
+                                    disabled={isCopyingRevisionCosts}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-brand-200 px-3 py-1.5 text-xs font-semibold text-brand-700 hover:bg-brand-50 disabled:opacity-50"
+                                >
+                                    {isCopyingRevisionCosts && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                    Salin COGS ke {target.id}
+                                </button>
+                            ))}
+                            <button
+                                type="button"
+                                onClick={() => setShowCategoryModal(true)}
+                                className="inline-flex items-center gap-1.5 text-xs font-semibold text-brand-600 hover:text-brand-700 hover:bg-brand-50 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                            >
+                                <FolderPlus className="w-3.5 h-3.5" />
+                                <span>+ Kelola Kategori</span>
+                            </button>
+                        </div>
                     </div>
                     <div className="p-0 overflow-x-auto">
                         <table className="w-full text-left border-collapse">
@@ -828,7 +854,7 @@ export default function SalesOrderDetail({ so, costCategories = [], isFinance, c
                                             <input
                                                 ref={costFileRef}
                                                 type="file"
-                                                accept=".png,.jpg,.jpeg,.pdf"
+                                                accept=".png,.jpg,.jpeg,.pdf,.xls,.xlsx,.csv"
                                                 className="hidden"
                                                 onChange={e => setNewCostFile(e.target.files?.[0] || null)}
                                             />
@@ -1086,7 +1112,7 @@ export default function SalesOrderDetail({ so, costCategories = [], isFinance, c
                                     )}
                                     <input
                                         type="file"
-                                        accept=".png,.jpg,.jpeg,.pdf"
+                                        accept=".png,.jpg,.jpeg,.pdf,.xls,.xlsx,.csv"
                                         onChange={e => setEditCostFile(e.target.files?.[0] || null)}
                                         className="w-full text-xs text-surface-600 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-surface-100 file:text-surface-700 hover:file:bg-surface-200 cursor-pointer"
                                     />

@@ -9,6 +9,8 @@ use App\Models\SalesOrder;
 use App\Models\SalesOrderCost;
 use App\Models\User;
 use App\Services\NotificationService;
+use App\Services\DocumentVisibility;
+use App\Services\SalesOrderRevisionCosts;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\DB;
@@ -119,6 +121,20 @@ class SalesOrderController extends Controller
             $relatedPurchaseOrder = $relatedPurchaseOrders->first();
         }
 
+        $revisionCostTargets = $salesOrder->costs->isNotEmpty() && DocumentVisibility::allows($user, 'sales_orders_edit')
+            ? $salesOrder->revisedSalesOrders()
+                ->whereHas('quotation', fn ($query) => $query
+                    ->where('relation_type', 'revision')
+                    ->where('source_sales_order_id', $salesOrder->id))
+                ->whereDoesntHave('costs')
+                ->get(['id', 'quotation_id'])
+                ->filter(fn ($target) => DocumentVisibility::apply(
+                    SalesOrder::query(), $user, 'sales_orders'
+                )->whereKey($target->id)->exists())
+                ->map(fn ($target) => ['id' => $target->id, 'quotation_id' => $target->quotation_id])
+                ->values()->all()
+            : [];
+
         return Inertia::render('SalesOrderDetail', [
             'so' => [
                 'id' => $salesOrder->id,
@@ -149,6 +165,7 @@ class SalesOrderController extends Controller
                 'total_cogs' => $totalCogs,
                 'total_cost' => $totalCost,
                 'grand_total' => $grandTotal,
+                'revision_cost_targets' => $revisionCostTargets,
                 'customer' => $salesOrder->customer ? [
                     'id' => $salesOrder->customer->id,
                     'name' => $salesOrder->customer->name,
@@ -415,7 +432,7 @@ class SalesOrderController extends Controller
             'description' => 'required|string|max:255',
             'amount' => 'required|numeric|min:1',
             'cost_date'   => 'nullable|date',
-            'attachment'  => 'nullable|file|mimes:png,jpg,jpeg,pdf|max:2048',
+            'attachment'  => 'nullable|file|mimes:png,jpg,jpeg,pdf,xls,xlsx,csv|max:10240',
         ]);
 
         $attachmentPath = null;
@@ -424,9 +441,10 @@ class SalesOrderController extends Controller
             $ext  = $file->getClientOriginalExtension();
             $desc = \Illuminate\Support\Str::slug($validated['description'], '_');
             $date = $validated['cost_date'] ?? now()->toDateString();
-            $filename = "{$desc}_{$date}.{$ext}";
+            $filename = "{$desc}_{$date}_".\Illuminate\Support\Str::uuid().".{$ext}";
             $attachmentPath = $file->storeAs("so-costs/{$salesOrder->id}", $filename, 'public');
         }
+        unset($validated['attachment']);
         $salesOrder->costs()->create(array_merge($validated, [
             'attachment_path' => $attachmentPath,
         ]));
@@ -443,6 +461,21 @@ class SalesOrderController extends Controller
         return back()->with('message', 'Biaya tambahan (cost) berhasil ditambahkan.');
     }
 
+    public function copyRevisionCosts(Request $request, SalesOrder $salesOrder, SalesOrderRevisionCosts $revisionCosts)
+    {
+        DocumentVisibility::authorize($request->user(), 'sales_orders', $salesOrder);
+        abort_unless(DocumentVisibility::allows($request->user(), 'sales_orders_edit'), 403);
+        $sourceSalesOrder = $salesOrder->quotation?->sourceSalesOrder;
+        abort_unless($sourceSalesOrder, 404);
+        DocumentVisibility::authorize($request->user(), 'sales_orders', $sourceSalesOrder);
+
+        $copied = $revisionCosts->copyIfMissing($salesOrder, $request->user()->id);
+
+        return $copied
+            ? back()->with('message', "{$copied} baris COGS disalin dari SO sebelumnya.")
+            : back()->with('error', 'Tidak ada COGS yang dapat disalin dari SO sebelumnya.');
+    }
+
     public function updateCost(Request $request, SalesOrder $salesOrder, SalesOrderCost $cost)
     {
         $validated = $request->validate([
@@ -451,22 +484,32 @@ class SalesOrderController extends Controller
             'description' => 'required|string|max:255',
             'amount' => 'required|numeric|min:1',
             'cost_date'   => 'nullable|date',
-            'attachment'  => 'nullable|file|mimes:png,jpg,jpeg,pdf|max:2048',
+            'attachment'  => 'nullable|file|mimes:png,jpg,jpeg,pdf,xls,xlsx,csv|max:10240',
         ]);
 
+        $previousAttachmentPath = $cost->attachment_path;
         if ($request->hasFile('attachment')) {
-            if ($cost->attachment_path) {
-                Storage::disk('public')->delete($cost->attachment_path);
-            }
             $file = $request->file('attachment');
             $ext  = $file->getClientOriginalExtension();
             $desc = \Illuminate\Support\Str::slug($validated['description'], '_');
             $date = $validated['cost_date'] ?? now()->toDateString();
-            $filename = "{$desc}_{$date}.{$ext}";
+            $filename = "{$desc}_{$date}_".\Illuminate\Support\Str::uuid().".{$ext}";
             $validated['attachment_path'] = $file->storeAs("so-costs/{$salesOrder->id}", $filename, 'public');
         }
+        unset($validated['attachment']);
 
-        $cost->update($validated);
+        try {
+            $cost->update($validated);
+        } catch (\Throwable $exception) {
+            if (isset($validated['attachment_path'])) {
+                Storage::disk('public')->delete($validated['attachment_path']);
+            }
+            throw $exception;
+        }
+        if ($previousAttachmentPath && $previousAttachmentPath !== $cost->attachment_path
+            && ! SalesOrderCost::where('attachment_path', $previousAttachmentPath)->exists()) {
+            Storage::disk('public')->delete($previousAttachmentPath);
+        }
 
         $salesOrder->load(['items', 'costs']);
         $totalItemVal = $salesOrder->items->sum(fn ($i) => ($i->qty * $i->price));
@@ -482,10 +525,11 @@ class SalesOrderController extends Controller
 
     public function destroyCost(SalesOrder $salesOrder, SalesOrderCost $cost)
     {
-        if ($cost->attachment_path) {
-            Storage::disk('public')->delete($cost->attachment_path);
-        }
+        $attachmentPath = $cost->attachment_path;
         $cost->delete();
+        if ($attachmentPath && ! SalesOrderCost::where('attachment_path', $attachmentPath)->exists()) {
+            Storage::disk('public')->delete($attachmentPath);
+        }
 
         $salesOrder->load(['items', 'costs']);
         $totalItemVal = $salesOrder->items->sum(fn ($i) => ($i->qty * $i->price));
